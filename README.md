@@ -4,11 +4,19 @@ The reusable GitHub Actions workflow that drives a per-PR preview on the
 [Churner preview stack](https://github.com/churner-ai/preview-stack/blob/v2/README.md).
 
 Apply the stack once; then every pull request builds, deploys as its own
-Fargate service, reports itself to Churner, and tears itself down — through
+Fargate service, and tears itself down — through
 the deployer role the stack created, in your account, under your identity.
 
 ## Changelog
 
+- **v11** — the workflow reports nothing to Churner: the steps that posted
+  `building`, `failed` and `destroyed` through `churner-ai/report-preview`
+  are gone. Churner reads each pull request's preview from the GitHub
+  Deployment your own calling workflow publishes to the `preview-pr-<n>`
+  environment (the `deployment` and `retire-deployment` jobs below). A
+  failure before the build starts fails the job, and the `deployment` job
+  after it fails with it. Same inputs as v10; the preview token still reads
+  the project's saved preview settings.
 - **v10** — the workflow's comments and warnings name the preview's own
   expiry deadline, not the stack's sweep, as what tears a preview down and
   removes one left behind. Same inputs and steps as v9.
@@ -85,7 +93,7 @@ jobs:
     permissions:
       id-token: write     # mint the OIDC assertion for the deployer role
       contents: read      # check out the pull request's head commit
-    uses: churner-ai/preview-workflow/.github/workflows/preview.yml@v10
+    uses: churner-ai/preview-workflow/.github/workflows/preview.yml@v11
     with:
       project: ACME
       preview-zone: preview.example.com
@@ -99,7 +107,40 @@ jobs:
       controller-function: churner-preview-acme-controller
     secrets:
       preview-token: ${{ secrets.CHURNER_PREVIEW_TOKEN }}
+  # Churner reads the preview from this Deployment: `success` once the
+  # preview answers, failed when the preview job failed.
+  deployment:
+    needs: preview
+    if: ${{ always() && github.event.action != 'closed' && (needs.preview.result == 'success' || needs.preview.result == 'failure') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions: {}
+    environment:
+      name: preview-pr-${{ github.event.pull_request.number }}
+      url: https://${{ github.event.pull_request.number }}.preview.example.com
+    steps:
+      - if: ${{ needs.preview.result != 'success' }}
+        run: exit 1
+      - env:
+          PREVIEW_URL: https://${{ github.event.pull_request.number }}.preview.example.com
+        run: until curl -fsS --max-time 10 --proto '=https' -o /dev/null "$PREVIEW_URL/"; do sleep 15; done
+  # A close without a merge: the preview is destroyed.
+  retire-deployment:
+    if: ${{ github.event.action == 'closed' && github.event.pull_request.merged != true }}
+    runs-on: ubuntu-latest
+    permissions:
+      deployments: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          ENVIRONMENT: preview-pr-${{ github.event.pull_request.number }}
+        run: |
+          for id in $(gh api "repos/${GITHUB_REPOSITORY}/deployments?environment=${ENVIRONMENT}" --jq '.[].id'); do
+            gh api -X POST "repos/${GITHUB_REPOSITORY}/deployments/${id}/statuses" -f state=inactive > /dev/null
+          done
 ```
+
+Churner generates this caller for you and keeps it current.
 
 `permissions` goes on **your** job, not inside the reusable workflow — a
 called workflow can only narrow what the caller was granted. Three things
@@ -107,7 +148,8 @@ have to be true or the role assume fails, all three inherited from the
 stack's trust policy:
 
 - `id-token: write`, or there is no OIDC token to present;
-- **no `environment:` on the calling job** — an environment adds
+- **no `environment:` on the calling job** (the `preview` job; the
+  `deployment` job assumes no role) — an environment adds
   `:environment:<name>` to the token's `sub` claim, which no longer matches
   the `repo:<owner>/<repo>:pull_request` the role trusts;
 - **the pull request is not from a fork.** GitHub does not issue a writable
@@ -210,30 +252,31 @@ Churner's Infrastructure page.
 
 | Step | Where | AWS action used |
 |---|---|---|
-| `building` event | runner | — |
 | assume the deployer role | runner | `sts:AssumeRoleWithWebIdentity` (the role's trust policy) |
-| fetch preview settings | runner | `GET …/api/projects/:key/previews/settings`, same bearer as the events above — fail-soft |
+| fetch preview settings | runner | `GET …/api/projects/:key/previews/settings`, the preview token as bearer — fail-soft |
 | upload the head commit (`git archive`, no history) to `build-contexts/<repo>/<pr>/<sha>.tar.gz` | runner | `s3:PutObject` |
 | start the image build from that upload, the deploy request on it | runner | `codebuild:StartBuild` (source overridden to the upload) — the job ends here |
 | build the image, reusing the project's cached layers | CodeBuild | the build role: push/pull on the stack's own registry |
 | hear the finished build, read it back | events function | the stack's build-finished rule; `codebuild:BatchGetBuilds` on the stack's project |
 | register the task, create or update the service, route `<pr>.<preview-zone>` | events function | the controller's own role |
 | inject the database URL and app secrets | **ECS** | the stack's task execution role |
-| readiness gate, `ready` / `queued` / `failed` event, superseded-image clean-up | events function | the stack's stored Churner preview token |
-| `destroyed` on close | runner | `lambda:InvokeFunction` |
+| readiness gate, superseded-image clean-up | events function | the controller's own role |
+| teardown on close | runner | `lambda:InvokeFunction` |
+| the `preview-pr-<n>` Deployment Churner reads | your `deployment` / `retire-deployment` jobs | — |
 
 The database password and the application secrets never reach the runner.
 The one credential that does cross the runner is the Churner preview token,
-and it reaches the action as an input rather than a command line.
+which reads the project's saved preview settings; it reaches curl on stdin,
+never a command line.
 
 ## What your image has to do
 
 **Have a `Dockerfile` at the repository root** — the build is `docker build .`
 on the uploaded commit. A commit without one has no app to preview yet: the
 job builds nothing, writes "Nothing to preview yet" to its summary, and
-passes. It reports nothing to Churner — unless an earlier commit of the same
-pull request left a preview running, which it destroys through the controller
-and reports `destroyed`. That clean-up is fail-soft.
+passes — unless an earlier commit of the same pull request left a preview
+running, which it destroys through the controller. That clean-up is
+fail-soft.
 
 **Listen on `$PORT`** (8080). A container that hard-codes another port never
 answers the readiness gate.

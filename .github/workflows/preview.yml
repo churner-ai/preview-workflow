@@ -2,21 +2,24 @@
 #
 # A customer calls this from a short workflow of their own (see README.md).
 # It uploads the pull request's head commit (a `git archive` of the checkout,
-# no history) to the preview stack's build-context bucket, reports `building`
-# to Churner through `churner-ai/report-preview`, starts the image build on
-# the stack's CodeBuild project — and ends. It does not wait for the build:
-# the deploy request rides on the build, and when the build finishes the
-# stack's own events function deploys it as this pull request's Fargate
-# service at `<pr>.<preview-zone>`, waits for it to answer, and reports
-# `ready`, `queued` or `failed` to Churner itself. The build never fetches
-# from GitHub, so a private repository needs no CodeBuild source credential.
+# no history) to the preview stack's build-context bucket, starts the image
+# build on the stack's CodeBuild project — and ends. It does not wait for the
+# build: the deploy request rides on the build, and when the build finishes
+# the stack's own events function deploys it as this pull request's Fargate
+# service at `<pr>.<preview-zone>`. The build never fetches from GitHub, so a
+# private repository needs no CodeBuild source credential.
+#
+# It reports nothing to Churner. Churner reads each pull request's preview
+# from the GitHub Deployment the caller's own `deployment` job publishes to
+# the `preview-pr-<n>` environment once the preview answers (a job that
+# calls a reusable workflow cannot declare an `environment` itself).
 #
 # Fargate is the only runtime. There is no shared preview host and no SSM
 # path: every preview is one ECS service, scaled to zero when idle and woken
 # by its next request.
 #
 # A commit with no `Dockerfile` at its root has no app to preview yet: the job
-# builds nothing, reports nothing, says so in its summary, and passes.
+# builds nothing, says so in its summary, and passes.
 #
 # ## Everything it does, it does with the deployer role's enumerated grants
 #
@@ -39,8 +42,8 @@
 #
 # The database master password and the application's secrets are injected by
 # ECS under the stack's own task execution role. The runner holds exactly one
-# credential — the Churner preview token — and it crosses only as an action
-# input, never a command line.
+# credential — the Churner preview token, which reads the project's saved
+# preview settings — and it reaches curl on stdin, never a command line.
 #
 # This file is authored in the churner monorepo under
 # `github-actions/preview-workflow/`; `shared/tests/preview-workflow.test.ts`
@@ -189,8 +192,8 @@ jobs:
       contents: read
     steps:
       # v6 runs previews on Fargate only. A caller still asking for the
-      # retired host runtime is told so here, before anything is built or
-      # reported, rather than failing somewhere less legible.
+      # retired host runtime is told so here, before anything is built,
+      # rather than failing somewhere less legible.
       - name: Check the runtime
         env:
           RUNTIME: ${{ inputs.runtime }}
@@ -210,11 +213,10 @@ jobs:
       # The image is built with `docker build .` at the root of the uploaded
       # commit. A repository with no root Dockerfile has no app to preview
       # yet — a fresh project whose first app change has not merged — and
-      # building it can only fail. So nothing is built and nothing new is
-      # reported: no record means no preview, which is the truth, whereas a
-      # `failed` would say a preview broke and a failing required check would
-      # block every pull request (Churner's own workflow update included)
-      # until an app exists. Every later step is gated on `present`. The one
+      # building it can only fail. So nothing is built: no preview is the
+      # truth, whereas a failure would say a preview broke and a failing
+      # required check would block every pull request (Churner's own workflow
+      # update included) until an app exists. Every later step is gated on `present`. The one
       # thing a no-Dockerfile run DOES do is retire a preview an EARLIER
       # commit of this pull request left running (below).
       - name: Look for a Dockerfile
@@ -234,10 +236,8 @@ jobs:
 
       # A pull request whose latest commit deleted the Dockerfile may still
       # have a preview from an earlier commit — a container serving code the
-      # branch no longer has, and a record saying `ready`. Tear it down with
-      # the same checksum-verified script the close teardown runs, and report
-      # `destroyed` ONLY when there was a container to remove; a pull request
-      # that never had a preview posts nothing. Entirely fail-soft: a
+      # branch no longer has. Ask the stack's controller to tear it down ONLY
+      # when there is a container to remove. Entirely fail-soft: a
       # repository with no app yet must never get a red check from here, and
       # the preview's expiry deadline is the backstop for anything this could not reach.
       - if: steps.app.outputs.present == 'false'
@@ -252,7 +252,6 @@ jobs:
       # The same, on Fargate: ask the controller whether this pull request
       # has a preview, and destroy it only if it does. Fail-soft likewise.
       - name: Retire an earlier Fargate preview of this pull request
-        id: retire-fargate
         if: steps.app.outputs.present == 'false' && steps.credentials-retire.outcome == 'success'
         env:
           PR_NUMBER: ${{ github.event.pull_request.number }}
@@ -290,32 +289,6 @@ jobs:
           [ "$(jq -r '.ok // false' "${RUNNER_TEMP}/destroy-out.json")" = "true" ] \
             || skip "$(jq -r '.error // "the controller refused"' "${RUNNER_TEMP}/destroy-out.json")"
           echo "Removed the preview an earlier commit of pull request #${PR_NUMBER} left running."
-          echo 'torn-down=true' >> "$GITHUB_OUTPUT"
-
-      - if: steps.retire-fargate.outputs.torn-down == 'true'
-        continue-on-error: true
-        uses: churner-ai/report-preview@v1
-        with:
-          token: ${{ secrets.preview-token }}
-          project: ${{ inputs.project }}
-          type: destroyed
-          pr: ${{ github.event.pull_request.number }}
-          sha: ${{ github.event.pull_request.head.sha }}
-          tracker-url: ${{ inputs.tracker-url }}
-
-      # `building` next, before anything that can fail once there is an app
-      # to build. Without it a build that dies in its first minute is
-      # indistinguishable from one that was never attempted.
-      - if: steps.app.outputs.present == 'true'
-        uses: churner-ai/report-preview@v1
-        with:
-          token: ${{ secrets.preview-token }}
-          project: ${{ inputs.project }}
-          type: building
-          pr: ${{ github.event.pull_request.number }}
-          sha: ${{ github.event.pull_request.head.sha }}
-          tracker-url: ${{ inputs.tracker-url }}
-          build-log-url: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
 
       - if: steps.app.outputs.present == 'true'
         uses: aws-actions/configure-aws-credentials@796449b3e38e3c256861227399e58b780e0e5538 # v6
@@ -422,9 +395,7 @@ jobs:
       # not wait for the build: the deploy request rides on the build as its
       # `CHURNER_PREVIEW_REQUEST` environment variable, and when the build
       # finishes the stack's own events function — handed the build by an
-      # EventBridge rule — deploys it as this pull request's Fargate service,
-      # waits for its address to answer, and reports `ready`, `queued` or
-      # `failed` to Churner itself (a failed build with its CodeBuild log).
+      # EventBridge rule — deploys it as this pull request's Fargate service.
       # Secrets are injected by ECS under the stack's own task execution
       # role; the runner never holds one.
       - name: Start the image build
@@ -617,29 +588,8 @@ jobs:
             echo '### Preview building'
             echo
             echo "Commit \`${HEAD_SHA}\` is building as \`${image_tag}\` ([build log](${log_url}))."
-            echo "When it finishes, the preview stack deploys it at https://${PR_NUMBER}.${PREVIEW_ZONE} and tells Churner when it answers — this job does not wait."
+            echo "When it finishes, the preview stack deploys it at https://${PR_NUMBER}.${PREVIEW_ZONE}; this job does not wait."
           } >> "$GITHUB_STEP_SUMMARY"
-
-      # A failure HERE, before the build started, is reported: once it has
-      # started, the stack's events function reports the build's outcome.
-      # A CANCELLED run is not a verdict and reports nothing: it was replaced
-      # by a newer run of the same pull request (which reports for its own
-      # commit — the same one, when a label and a push raced on one head), so
-      # a `failed` here would only flash red and send the ticket back for
-      # nothing. A record a cancelled run leaves at `building` is Churner's
-      # stale-`building` deadline to settle. Never for a commit with no
-      # Dockerfile either: nothing was attempted there, so nothing failed.
-      - if: failure() && steps.app.outputs.present != 'false'
-        uses: churner-ai/report-preview@v1
-        with:
-          token: ${{ secrets.preview-token }}
-          project: ${{ inputs.project }}
-          type: failed
-          pr: ${{ github.event.pull_request.number }}
-          sha: ${{ github.event.pull_request.head.sha }}
-          error: The preview pipeline failed before its image build started.
-          tracker-url: ${{ inputs.tracker-url }}
-          build-log-url: ${{ steps.build.outputs.log-url || format('{0}/{1}/actions/runs/{2}', github.server_url, github.repository, github.run_id) }}
 
   # Its own job so it runs whether the pull request merged or was abandoned
   # (a merged one's preview is kept until its deadline, then that deadline
@@ -663,8 +613,8 @@ jobs:
       contents: read
     steps:
       # v6 runs previews on Fargate only. A caller still asking for the
-      # retired host runtime is told so here, before anything is built or
-      # reported, rather than failing somewhere less legible.
+      # retired host runtime is told so here, before anything is built,
+      # rather than failing somewhere less legible.
       - name: Check the runtime
         env:
           RUNTIME: ${{ inputs.runtime }}
@@ -682,20 +632,16 @@ jobs:
 
       # A MERGED pull request's preview is KEPT, asleep, for the project's
       # keep hours (`keepMergedHours` in the saved settings; 0 = torn down
-      # now), and the preview's deadline tears it down at that time and
-      # reports `destroyed` itself. Anything else — closed without merging,
+      # now), and the preview's deadline tears it down at that time.
+      # Anything else — closed without merging,
       # a keep of 0 hours, a stack whose controller predates `keep` — is the
       # teardown: the controller writes the pull request's tombstone before
       # anything else, so from its first step the teardown is committed: no
       # build still running may put the preview back, and the preview's
       # deadline finishes any teardown this call could not. A refusal fails the job —
-      # never a warning — and `destroyed` is reported only once the stack
-      # has removed the preview or committed to removing it (`tombstoned`);
-      # the deadline reports `destroyed` itself when it finishes one. The keep
-      # settings are fetched like the deploy's (fail-soft: without them the
-      # stack's own values apply).
+      # never a warning. The keep settings are fetched like the deploy's
+      # (fail-soft: without them the stack's own values apply).
       - name: Tear the Fargate preview down
-        id: teardown
         env:
           PR_NUMBER: ${{ github.event.pull_request.number }}
           MERGED: ${{ github.event.pull_request.merged }}
@@ -757,25 +703,8 @@ jobs:
             invoke
           fi
           if [ "$(jq -r '.ok // false' "${RUNNER_TEMP}/teardown-out.json")" = "true" ]; then
-            echo 'committed=true' >> "$GITHUB_OUTPUT"
             exit 0
           fi
           reason="$(jq -r '.error // "the controller returned no answer"' "${RUNNER_TEMP}/teardown-out.json")"
-          if [ "$(jq -r '.tombstoned // false' "${RUNNER_TEMP}/teardown-out.json")" = "true" ]; then
-            echo 'committed=true' >> "$GITHUB_OUTPUT"
-          fi
           echo "::error::teardown refused: ${reason}"
           exit 1
-
-      # Only for a teardown the stack performed or committed to: a record
-      # saying `destroyed` while the preview may still be running would hide
-      # it. `destroyed` is accepted from any state by the contract.
-      - if: always() && steps.teardown.outputs.committed == 'true'
-        uses: churner-ai/report-preview@v1
-        with:
-          token: ${{ secrets.preview-token }}
-          project: ${{ inputs.project }}
-          type: destroyed
-          pr: ${{ github.event.pull_request.number }}
-          sha: ${{ github.event.pull_request.head.sha }}
-          tracker-url: ${{ inputs.tracker-url }}
