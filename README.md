@@ -9,6 +9,9 @@ the deployer role the stack created, in your account, under your identity.
 
 ## Changelog
 
+- **v12** — the workflow is unchanged from v11; this README names Churner's
+  production server as the workflow's only publisher. Same inputs and steps
+  as v11.
 - **v11** — the workflow reports nothing to Churner: the steps that posted
   `building`, `failed` and `destroyed` through `churner-ai/report-preview`
   are gone. Churner reads each pull request's preview from the GitHub
@@ -298,9 +301,11 @@ under `github-actions/preview-workflow/`. The standalone
 there is overwritten by the next release without ever having run against the
 tests.
 
-`scripts/release-preview-workflow.sh` publishes it. `uses:` resolves a
-reusable workflow only under `.github/workflows/`, so the release copies
-**two files and no others**:
+Churner's production server is its only publisher: when a release goes live
+in production, the server publishes each artefact `PUBLISHED_ARTEFACTS` lists
+that the release changed. `uses:` resolves a reusable workflow only under
+`.github/workflows/`, so the publish copies **two files**, beside a
+`PUBLISHED.md` naming the build they came from:
 
 ```
 workflow.yml  ->  .github/workflows/preview.yml
@@ -308,7 +313,7 @@ README.md     ->  README.md
 ```
 
 Tags are immutable once published: `@v5` keeps serving exactly what every
-caller still pinned to it runs, and a change cuts the next tag.
+caller still pinned to it runs, and a change publishes the next tag.
 
 ```
 # from a churner monorepo checkout
