@@ -6,4 +6,4 @@ Do not patch them here: the next release overwrites them.
 - `.github/workflows/preview.yml` from `github-actions/preview-workflow/workflow.yml`
 - `README.md` from `github-actions/preview-workflow/README.md`
 
-Published as `v12` by Churner's production server from monorepo commit `12d3e4a49e9d`.
+Published as `v13` by Churner's production server from monorepo commit `f1729c477522`.

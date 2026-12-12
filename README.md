@@ -9,6 +9,11 @@ the deployer role the stack created, in your account, under your identity.
 
 ## Changelog
 
+- **v13** — new optional inputs `target` and `build-size` (both default
+  `''`). `target` names the Dockerfile stage to build (`docker build
+  --target`); `build-size` the CodeBuild compute type the build runs at.
+  Empty, the build is exactly as on v12: the Dockerfile's last stage, at the
+  stack's own size.
 - **v12** — the workflow is unchanged from v11; this README names Churner's
   production server as the workflow's only publisher. Same inputs and steps
   as v11.
@@ -177,6 +182,8 @@ stack's trust policy:
 | `runtime` | no | `fargate` | Where previews run. `fargate` is the only value; anything else fails the job before it builds. New in v6. |
 | `controller-function` | yes | — | The stack's `PreviewControllerFunctionName` output. The deployer role may invoke this function and nothing else. New in v6. |
 | `tracker-url` | no | `https://churner.ai` | Base URL of your Churner instance. https only. |
+| `target` | no | `''` | The Dockerfile stage to build. Empty builds the last stage. Churner's caller passes the `.churner/preview.json` `design.target` for a pull request labelled `churner-design`. New in v13. |
+| `build-size` | no | `''` | The CodeBuild compute type the build runs at, `BUILD_GENERAL1_SMALL` to `BUILD_GENERAL1_2XLARGE`. Empty runs at the stack's own size (`.churner/image-build.json`). Churner's caller passes the `.churner/preview.json` `design.size` for a pull request labelled `churner-design`. New in v13. |
 | `runs-on` | no | `"ubuntu-latest"` | The runner both jobs run on, as JSON: a label string, or an array of a self-hosted runner's labels, e.g. `'["self-hosted","linux","x64"]'`. A self-hosted runner needs bash, git, curl, jq and AWS CLI v2 on PATH (no Docker: CodeBuild builds the image), and egress to GitHub, AWS and your Churner instance. New in v7. |
 
 | Secret | Required | Meaning |
@@ -275,7 +282,7 @@ never a command line.
 ## What your image has to do
 
 **Have a `Dockerfile` at the repository root** — the build is `docker build .`
-on the uploaded commit. A commit without one has no app to preview yet: the
+on the uploaded commit (with `--target <stage>` when `target` names one). A commit without one has no app to preview yet: the
 job builds nothing, writes "Nothing to preview yet" to its summary, and
 passes — unless an earlier commit of the same pull request left a preview
 running, which it destroys through the controller. That clean-up is

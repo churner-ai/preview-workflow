@@ -164,6 +164,28 @@ on:
         required: false
         type: string
         default: '"ubuntu-latest"'
+      target:
+        description: >-
+          The Dockerfile stage to build (`docker build --target`). Empty, the
+          default, builds the Dockerfile's last stage, as before. Churner's
+          callers pass the project's design target (`.churner/preview.json`
+          `design.target`) for a pull request labelled `churner-design`, and
+          nothing otherwise. New in v13.
+        required: false
+        type: string
+        default: ''
+      build-size:
+        description: >-
+          The CodeBuild compute type this build runs at, one of
+          `BUILD_GENERAL1_SMALL` to `BUILD_GENERAL1_2XLARGE`. Empty, the
+          default, runs at the stack's own size (`.churner/image-build.json`).
+          Churner's callers pass the design target's size
+          (`.churner/preview.json` `design.size`) for a pull request labelled
+          `churner-design`: a watch build needs more than an ordinary
+          preview. New in v13.
+        required: false
+        type: string
+        default: ''
     secrets:
       preview-token:
         description: >-
@@ -413,6 +435,8 @@ jobs:
           MAX_OPEN_PREVIEWS: ${{ steps.settings.outputs.max-open-previews }}
           PREVIEW_ZONE: ${{ inputs.preview-zone }}
           HEALTH_PATH: ${{ inputs.health-path }}
+          BUILD_TARGET: ${{ inputs.target }}
+          BUILD_SIZE: ${{ inputs.build-size }}
         run: |
           set -euo pipefail
 
@@ -440,6 +464,13 @@ jobs:
           esac
           case "$PREVIEW_ZONE" in
             ""|*[!a-z0-9.-]*) echo "::error::preview-zone must be a lower-case DNS name (got '${PREVIEW_ZONE}')"; exit 1 ;;
+          esac
+          if [ -n "$BUILD_TARGET" ] && ! [[ "$BUILD_TARGET" =~ ^[A-Za-z][A-Za-z0-9_.-]{0,62}$ ]]; then
+            echo "::error::target must name a Dockerfile stage (got '${BUILD_TARGET}')"; exit 1
+          fi
+          case "$BUILD_SIZE" in
+            ''|BUILD_GENERAL1_SMALL|BUILD_GENERAL1_MEDIUM|BUILD_GENERAL1_LARGE|BUILD_GENERAL1_XLARGE|BUILD_GENERAL1_2XLARGE) ;;
+            *) echo "::error::build-size must be one of BUILD_GENERAL1_SMALL, BUILD_GENERAL1_MEDIUM, BUILD_GENERAL1_LARGE, BUILD_GENERAL1_XLARGE, BUILD_GENERAL1_2XLARGE, or empty for the stack's own size (got '${BUILD_SIZE}')"; exit 1 ;;
           esac
 
           # Repository conventions, both optional. See docs/customer/preview-seed.md.
@@ -543,15 +574,30 @@ jobs:
               '{pr: $pr, sha: $sha, healthPath: $health, ttlHours: $ttl, maxOpenPreviews: $cap, secretKeys: $keys, seedKey: $seed, runOrder: $order, runUrl: $run}'
           )"
           # A file, not the CLI's `name=…,value=…` shorthand: the request is
-          # JSON, and the shorthand splits on its commas.
+          # JSON, and the shorthand splits on its commas. The stage rides as
+          # `CHURNER_BUILD_TARGET`, which the stack's buildspec passes to
+          # `docker build --target`; it is set only when a stage is named.
           jq -n \
             --arg tag "$image_tag" \
             --arg archive "$archive" \
             --arg request "$request" \
+            --arg target "$BUILD_TARGET" \
             '[{name: "IMAGE_TAG", value: $tag, type: "PLAINTEXT"},
               {name: "SOURCE_ARCHIVE", value: $archive, type: "PLAINTEXT"},
-              {name: "CHURNER_PREVIEW_REQUEST", value: $request, type: "PLAINTEXT"}]' \
+              {name: "CHURNER_PREVIEW_REQUEST", value: $request, type: "PLAINTEXT"}]
+             + (if $target == "" then [] else [{name: "CHURNER_BUILD_TARGET", value: $target, type: "PLAINTEXT"}] end)' \
             > "${RUNNER_TEMP}/build-environment.json"
+          # The size, only when one is named: otherwise the project's own.
+          # The empty array is expanded with `+`, which `set -u` accepts on
+          # every bash a self-hosted runner may carry.
+          size_override=()
+          if [ -n "$BUILD_SIZE" ]; then
+            size_override=(--compute-type-override "$BUILD_SIZE")
+            echo "Building at ${BUILD_SIZE}"
+          fi
+          if [ -n "$BUILD_TARGET" ]; then
+            echo "Building the Dockerfile stage ${BUILD_TARGET}"
+          fi
 
           # One provisioned project serves every pull request. Its own source
           # is S3, at the bucket's `build-contexts/` prefix, so only the
@@ -563,6 +609,7 @@ jobs:
               --project-name "$CODEBUILD_PROJECT" \
               --source-location-override "${BUILD_CONTEXT_BUCKET}/${key}" \
               --environment-variables-override "file://${RUNNER_TEMP}/build-environment.json" \
+              ${size_override[@]+"${size_override[@]}"} \
               --query 'build.arn' --output text
           )"
 
